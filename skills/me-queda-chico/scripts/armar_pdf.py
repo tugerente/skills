@@ -180,7 +180,8 @@ def _forma(t, validos: str, max_pal: int, max_len: int, que: str):
         raise SystemExit(f"{que} trae saltos de línea, espacios sobrantes o caracteres de control: una sola línea, limpia.")
     if not t or len(t) > max_len or not re.fullmatch(rf"[{validos}]+(?: [{validos}]+){{0,{max_pal - 1}}}", t):
         raise SystemExit(f"{que} no pasa la forma: 1 a {max_pal} palabras, hasta {max_len} caracteres, solo letras latinas"
-                         f"{', números y . \' - &' if '0-9' in validos else ''} (references/entrega.md).")
+                         f"" + (", números y . ' - &" if "0-9" in validos else "")
+                         + " (references/entrega.md).")
     return t
 
 
