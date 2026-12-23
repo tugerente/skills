@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["openpyxl>=3.1", "formulas>=1.2"]
+# dependencies = ["openpyxl>=3.1"]
 # ///
 """Molde del Excel de los skills de tuGerente (etapa 1 de docs/PLAN.md).
 
@@ -55,6 +55,7 @@ que falta como cero.
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 from urllib.parse import urlencode
@@ -390,25 +391,295 @@ def crear_libro(d: dict, salida: str | Path) -> Path:
     return Path(salida)
 
 
-def _guardar_valores(ruta) -> bool:
+# --- Evaluador mínimo de fórmulas (Python puro, sin librerías) ------------------------------------------------------
+# El contenedor de la API no trae `formulas` ni LibreOffice: sin esto las celdas calculadas llegan vacías a la vista previa
+# del celular. Entiende solo lo que usan nuestros Excel (IF, COUNT, ROUND, SUM… ver FUNCIONES); lo que no entienda NO se inventa:
+# la celda queda sin valor y el archivo avisa (ver `_guardar_valores`). Excel igual recalcula todo al abrir.
+class _ErrXl(Exception):
+    pass
+
+
+_TOK = re.compile(r"""\s*(?:(?P<num>\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|(?P<str>"(?:[^"]|"")*")|(?P<ref>(?:(?:'(?:[^']|'')+'|[A-Za-z_][\w.]*)!)?\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?)(?![\w(])|(?P<fn>[A-Za-z][A-Za-z0-9.]*)\(|(?P<bool>TRUE|FALSE)\b|(?P<op><>|<=|>=|[-+*/^&=<>%(),]))""", re.X)
+
+
+def _tokenizar(f: str):
+    pos, out = 0, []
+    while pos < len(f):
+        m = _TOK.match(f, pos)
+        if not m or m.end() == pos:
+            if f[pos:].strip() == "":
+                break
+            raise _ErrXl("no entiendo: " + f[pos:pos + 20])
+        pos = m.end()
+        k = m.lastgroup
+        out.append((k, m.group(k)))
+    return out
+
+
+def _col(c: str) -> int:
+    n = 0
+    for ch in c:
+        n = n * 26 + ord(ch) - 64
+    return n
+
+
+def _redondear(x, d, hacia_arriba=False):
+    from decimal import Decimal, ROUND_HALF_UP, ROUND_UP
+    q = Decimal(1).scaleb(-int(d))
+    v = Decimal(repr(float(x))).quantize(q, rounding=ROUND_UP if hacia_arriba else ROUND_HALF_UP) if d >= 0 else Decimal(repr(float(x))).quantize(Decimal(1).scaleb(-int(d)), rounding=ROUND_UP if hacia_arriba else ROUND_HALF_UP)
+    return float(v)
+
+
+class _Libro:
+    def __init__(self, ruta):
+        import openpyxl
+        self.wb = openpyxl.load_workbook(ruta)
+        self.memo, self.pila = {}, set()
+
+    def celda(self, hoja, ref):
+        k = (hoja, ref.replace("$", "").upper())
+        if k in self.memo:
+            return self.memo[k]
+        if k in self.pila:
+            raise _ErrXl("referencia circular")
+        v = self.wb[hoja][k[1]].value
+        if isinstance(v, str) and v.startswith("="):
+            self.pila.add(k)
+            try:
+                v = _Formula(self, hoja, v[1:]).valor()
+            finally:
+                self.pila.discard(k)
+        self.memo[k] = v
+        return v
+
+    def rango(self, hoja, a, b):
+        a, b = a.replace("$", ""), b.replace("$", "")
+        ma, mb = re.fullmatch(r"([A-Z]+)(\d+)", a), re.fullmatch(r"([A-Z]+)(\d+)", b)
+        c1, c2 = sorted((_col(ma.group(1)), _col(mb.group(1)))); r1, r2 = sorted((int(ma.group(2)), int(mb.group(2))))
+        from openpyxl.utils import get_column_letter as L
+        return [[self.celda(hoja, f"{L(c)}{r}") for c in range(c1, c2 + 1)] for r in range(r1, r2 + 1)]
+
+
+class _Formula:
+    def __init__(self, libro, hoja, texto):
+        self.l, self.hoja, self.t, self.i = libro, hoja, _tokenizar(texto), 0
+
+    def valor(self):
+        v = self.comp()
+        if self.i != len(self.t):
+            raise _ErrXl("sobra texto")
+        if isinstance(v, list):
+            raise _ErrXl("rango suelto")
+        return v
+
+    def mira(self):
+        return self.t[self.i] if self.i < len(self.t) else (None, None)
+
+    def op(self, *ops):
+        k, v = self.mira()
+        if k == "op" and v in ops:
+            self.i += 1
+            return v
+        return None
+
+    def comp(self):
+        a = self.concat()
+        while (o := self.op("=", "<>", "<=", ">=", "<", ">")):
+            b = self.concat(); a = _cmp(a, o, b)
+        return a
+
+    def concat(self):
+        a = self.suma()
+        while self.op("&"):
+            b = self.suma(); a = _txt(a) + _txt(b)
+        return a
+
+    def suma(self):
+        a = self.prod()
+        while (o := self.op("+", "-")):
+            b = self.prod(); a = _num(a) + _num(b) if o == "+" else _num(a) - _num(b)
+        return a
+
+    def prod(self):
+        a = self.pot()
+        while (o := self.op("*", "/")):
+            b = self.pot()
+            if o == "*": a = _num(a) * _num(b)
+            else:
+                if _num(b) == 0: raise _ErrXl("división por cero")
+                a = _num(a) / _num(b)
+        return a
+
+    def pot(self):
+        a = self.unario()
+        while self.op("^"):
+            a = _num(a) ** _num(self.unario())
+        return a
+
+    def unario(self):
+        if self.op("-"): return -_num(self.unario())
+        if self.op("+"): return self.unario()
+        a = self.atomo()
+        while self.op("%"): a = _num(a) / 100
+        return a
+
+    def atomo(self):
+        k, v = self.mira(); self.i += 1
+        if k == "num": return float(v) if ("." in v or "e" in v.lower()) else int(v)
+        if k == "str": return v[1:-1].replace('""', '"')
+        if k == "bool": return v == "TRUE"
+        if k == "ref": return self.ref(v)
+        if k == "op" and v == "(":
+            a = self.comp()
+            if not self.op(")"): raise _ErrXl("falta )")
+            return a
+        if k == "fn": return self.llamar(v.upper())
+        raise _ErrXl("fórmula incompleta")
+
+    def ref(self, v):
+        hoja = self.hoja
+        if "!" in v:
+            h, v = v.rsplit("!", 1); hoja = h[1:-1].replace("''", "'") if h.startswith("'") else h
+        if ":" in v:
+            a, b = v.split(":"); return self.l.rango(hoja, a, b)
+        return self.l.celda(hoja, v)
+
+    def args_crudos(self):
+        """Argumentos sin evaluar todavía (listas de fichas) para las funciones perezosas (IF, IFERROR)."""
+        out, prof, act = [], 0, []
+        while True:
+            k, v = self.mira(); self.i += 1
+            if k is None: raise _ErrXl("falta )")
+            if k == "op" and v == "(" or k == "fn": prof += 1
+            if k == "op" and v == ")":
+                if prof == 0:
+                    if act or out: out.append(act)
+                    return out
+                prof -= 1
+            if k == "op" and v == "," and prof == 0: out.append(act); act = []; continue
+            act.append((k, v))
+
+    def sub(self, fichas):
+        f = _Formula(self.l, self.hoja, ""); f.t = fichas; f.i = 0
+        return f.valor_o_rango()
+
+    def valor_o_rango(self):
+        v = self.comp()
+        if self.i != len(self.t): raise _ErrXl("sobra texto")
+        return v
+
+    def llamar(self, nombre):
+        crudos = self.args_crudos()
+        if nombre == "IF":
+            c = self.sub(crudos[0])
+            if _cond(c): return self.sub(crudos[1]) if len(crudos) > 1 else True
+            return self.sub(crudos[2]) if len(crudos) > 2 else False
+        if nombre == "IFERROR":
+            try: return self.sub(crudos[0])
+            except (_ErrXl, ZeroDivisionError, OverflowError): return self.sub(crudos[1])
+        a = [self.sub(x) for x in crudos]
+        pl = lambda: [c for x in a for c in (_aplanar(x) if isinstance(x, list) else [x])]
+        if nombre == "COUNT": return sum(1 for x in pl() if _esnum(x))
+        if nombre == "SUM": return sum(_num(x) for x in pl() if _esnum(x))
+        if nombre == "AVERAGE":
+            n = [x for x in pl() if _esnum(x)]
+            if not n: raise _ErrXl("sin números")
+            return sum(n) / len(n)
+        if nombre in ("MIN", "MAX"):
+            n = [x for x in pl() if _esnum(x)]
+            return (min(n) if nombre == "MIN" else max(n)) if n else 0
+        if nombre == "ABS": return abs(_num(a[0]))
+        if nombre == "ROUND": return _redondear(_num(a[0]), _num(a[1]))
+        if nombre == "ROUNDUP": return _redondear(_num(a[0]), _num(a[1]), True) if _num(a[0]) >= 0 else -_redondear(-_num(a[0]), _num(a[1]), True)
+        if nombre == "ISTEXT": return isinstance(a[0], str)
+        if nombre == "ISNUMBER": return _esnum(a[0])
+        if nombre == "AND": return all(_cond(x) for x in pl() if x is not None)
+        if nombre == "OR": return any(_cond(x) for x in pl() if x is not None)
+        if nombre == "NOT": return not _cond(a[0])
+        if nombre == "LEN": return len(_txt(a[0]))
+        if nombre == "LEFT": return _txt(a[0])[: int(_num(a[1])) if len(a) > 1 else 1]
+        if nombre == "SUBSTITUTE": return _txt(a[0]).replace(_txt(a[1]), _txt(a[2]))
+        if nombre == "ROWS": return len(a[0]) if isinstance(a[0], list) else 1
+        if nombre == "COUNTBLANK": return sum(1 for x in pl() if x is None or x == "")
+        if nombre == "COUNTIF": return sum(1 for x in _aplanar(a[0]) if _crit(x, a[1]))
+        if nombre == "COUNTIFS":
+            rangos = [_aplanar(a[j]) for j in range(0, len(a), 2)]
+            return sum(1 for idx in range(len(rangos[0])) if all(_crit(rangos[j // 2][idx], a[j + 1]) for j in range(0, len(a), 2)))
+        raise _ErrXl("función no soportada: " + nombre)
+
+
+def _aplanar(x): return [c for fila in x for c in fila] if x and isinstance(x[0], list) else (x if isinstance(x, list) else [x])
+def _esnum(x): return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def _num(x):
+    if x is None: return 0
+    if isinstance(x, bool): return int(x)
+    if _esnum(x): return x
+    raise _ErrXl("texto en una cuenta")
+
+
+def _txt(x):
+    if x is None: return ""
+    if isinstance(x, bool): return "TRUE" if x else "FALSE"
+    if isinstance(x, float) and x == int(x): return str(int(x))
+    return str(x)
+
+
+def _cond(x):
+    if isinstance(x, str): raise _ErrXl("texto como condición")
+    return bool(x)
+
+
+def _cmp(a, o, b):
+    if a is None: a = "" if isinstance(b, str) else 0
+    if b is None: b = "" if isinstance(a, str) else 0
+    if isinstance(a, str) != isinstance(b, str):         # Excel: texto > número, siempre
+        a, b = (1, 0) if isinstance(a, str) else (0, 1)
+    elif isinstance(a, str): a, b = a.lower(), b.lower()
+    return {"=": a == b, "<>": a != b, "<=": a <= b, ">=": a >= b, "<": a < b, ">": a > b}[o]
+
+
+def _crit(x, c):
+    m = re.fullmatch(r"(<>|<=|>=|=|<|>)?(.*)", _txt(c), re.S); o, v = m.group(1) or "=", m.group(2)
+    try: vn = float(v)
+    except ValueError: vn = None
+    if vn is not None and _esnum(x): return _cmp(float(x), o, vn)
+    if vn is not None and o == "=" : return False
+    if x is None: return o == "<>" and v != ""
+    if _esnum(x) or not isinstance(x, str): return o == "<>"
+    return _cmp(x, o, v) if o in ("=", "<>") else False
+
+
+def _valores_propios(ruta) -> dict:
+    """{(HOJA, CELDA): valor} de todas las celdas con fórmula que este evaluador sabe calcular. Las demás no aparecen."""
+    libro = _Libro(ruta); out, no_se = {}, []
+    for ws in libro.wb:
+        for fila in ws.iter_rows():
+            for c in fila:
+                if isinstance(c.value, str) and c.value.startswith("="):
+                    try:
+                        v = libro.celda(ws.title, c.coordinate)
+                        if isinstance(v, (int, float, str, bool)): out[(ws.title.upper(), c.coordinate)] = v
+                    except (_ErrXl, ZeroDivisionError, OverflowError, KeyError, ValueError, TypeError, RecursionError) as e:
+                        no_se.append(f"{ws.title}!{c.coordinate}")
+    return out, no_se
+
+
+def _guardar_valores(ruta) -> list:
     """openpyxl guarda fórmulas sin su resultado y la vista previa (WhatsApp, Drive) muestra celdas vacías. Se
-    calculan con `formulas` y se escribe el resultado en el XML (<v>) junto a cada fórmula. Si algo falla, el
-    archivo queda como estaba (sin valores guardados; Excel igual calcula al abrir)."""
-    import re, shutil, zipfile
+    calculan con el evaluador de arriba (Python puro: el contenedor de la API no trae `formulas` ni LibreOffice) y se
+    escribe el resultado en el XML (<v>) junto a cada fórmula. Devuelve la lista de celdas con fórmula que NO quedaron con
+    valor (vacía = todo bien); también las avisa por stderr. Excel igual recalcula todo al abrir."""
+    import shutil, zipfile
     from xml.sax.saxutils import escape as esc
     import openpyxl
     tmp = str(ruta) + ".tmp"
+    sin_valor = []
     try:
-        import formulas
-        sol = formulas.ExcelModel().loads(str(ruta)).finish().calculate()
-        valores = {}
-        for k, v in sol.items():
-            hoja, _, celda = k.rpartition("!")
-            if ":" in celda:
-                continue
-            hoja = hoja.split("]")[-1].strip("'").upper()
-            valores[(hoja, celda.upper())] = v.value[0][0] if hasattr(v, "value") else v
+        valores, no_se = _valores_propios(ruta)
         nombres = openpyxl.load_workbook(ruta).sheetnames
+        hechas = set()
         with zipfile.ZipFile(ruta) as zin, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
             for item in zin.infolist():
                 data = zin.read(item.filename)
@@ -419,21 +690,27 @@ def _guardar_valores(ruta) -> bool:
                     def poner(mc):
                         celda, attrs, f = mc.group(1), mc.group(2), mc.group(3)
                         x = valores.get((hoja, celda.upper()))
-                        if isinstance(x, bool) or not isinstance(x, (int, float, str)):
+                        if x is None:
                             return mc.group(0)
+                        hechas.add((hoja, celda.upper()))
+                        if isinstance(x, bool):
+                            return f'<c r="{celda}"{attrs} t="b">{f}<v>{int(x)}</v></c>'
                         if isinstance(x, str):
-                            return mc.group(0) if x.startswith("#") else f'<c r="{celda}"{attrs} t="str">{f}<v>{esc(x)}</v></c>'
+                            return f'<c r="{celda}"{attrs} t="str">{f}<v>{esc(x)}</v></c>'
                         return f'<c r="{celda}"{attrs}>{f}<v>{repr(float(x)) if isinstance(x, float) else repr(x)}</v></c>'
                     data = re.sub(r'<c r="([A-Z]+\d+)"((?: s="\d+")?)(?: t="\w+")?>(<f>.*?</f>)<v ?/?>(?:</v>)?</c>',
                                   poner, data.decode("utf-8")).encode("utf-8")
                 zout.writestr(item, data)
         shutil.move(tmp, ruta)
-        return True
-    except Exception as e:  # la entrega no se rompe por esto
+        sin_valor = list(no_se)
+    except Exception as e:  # la entrega no se rompe por esto, pero se dice
         if os.path.exists(tmp):
             os.remove(tmp)
         print("Aviso: no se guardaron los valores calculados:", e, file=sys.stderr)
-        return False
+        return ["todas"]
+    if sin_valor:
+        print("Aviso: celdas con fórmula sin valor guardado (la vista previa las mostrará vacías):", ", ".join(sin_valor[:20]), file=sys.stderr)
+    return sin_valor
 
 
 # --- Ejemplo --------------------------------------------------------------------------------------------------
